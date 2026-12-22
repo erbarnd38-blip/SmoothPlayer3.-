@@ -1,0 +1,102 @@
+      - name: Add video library and gestures
+        shell: bash
+        run: |
+          python3 - <<'PY_EOF'
+          from pathlib import Path
+          P = Path('app/src/main/java/com/example/smoothplayer/MainActivity.kt')
+          s = P.read_text()
+
+          def rep(a, b):
+              global s
+              assert a in s, 'not found: ' + a
+              s = s.replace(a, b, 1)
+
+          M = Path('app/src/main/AndroidManifest.xml')
+          m = M.read_text()
+          assert '<application' in m
+          M.write_text(m.replace('<application', '''<uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+              <application''', 1))
+
+          rep('page.addView(actionButton("▶   ভিডিও বাছুন"', '''page.addView(actionButton("▦   ভিডিও লাইব্রেরি", "ফোনের সব ভিডিও এক জায়গায়", true) {
+                      libraryPermission.launch(if (android.os.Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_VIDEO else Manifest.permission.READ_EXTERNAL_STORAGE)
+                  })
+                  page.addView(space(8))
+                  page.addView(actionButton("▶   ভিডিও বাছুন"''')
+
+          # Swipe up/down: left half = brightness, right half = volume
+          rep('override fun onDown(e: android.view.MotionEvent) = true', '''var moved = 0f
+                      override fun onDown(e: android.view.MotionEvent): Boolean {
+                          moved = 0f
+                          playerView.parent.requestDisallowInterceptTouchEvent(true)
+                          return true
+                      }
+                      override fun onScroll(e1: android.view.MotionEvent?, e2: android.view.MotionEvent, dx: Float, dy: Float): Boolean {
+                          val start = e1 ?: return false
+                          if (kotlin.math.abs(dy) < kotlin.math.abs(dx)) return false
+                          moved += dy
+                          val unit = playerView.height / 15f
+                          if (kotlin.math.abs(moved) < unit) return true
+                          val dir = if (moved > 0) 1 else -1
+                          moved = 0f
+                          if (start.x > playerView.width / 2) {
+                              val audio = getSystemService(AUDIO_SERVICE) as android.media.AudioManager
+                              audio.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, dir, android.media.AudioManager.FLAG_SHOW_UI)
+                          } else {
+                              val a = window.attributes
+                              val now = if (a.screenBrightness < 0) 0.5f else a.screenBrightness
+                              a.screenBrightness = (now + dir * 0.07f).coerceIn(0.02f, 1f)
+                              window.attributes = a
+                              status("ব্রাইটনেস ${(a.screenBrightness * 100).toInt()}%")
+                          }
+                          return true
+                      }''')
+
+          rep('private var pendingExport: File? = null', r'''private var pendingExport: File? = null
+              private val libraryPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { showLibrary() }
+
+              private fun showLibrary() {
+                  io.execute {
+                      val store = android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                      val items = mutableListOf<Pair<Long, String>>()
+                      runCatching {
+                          contentResolver.query(store, arrayOf("_id", "_display_name"), null, null, "date_added DESC")?.use { c ->
+                              while (c.moveToNext()) items.add(c.getLong(0) to (c.getString(1) ?: "ভিডিও"))
+                          }
+                      }
+                      mainHandler.post {
+                          if (isFinishing || isDestroyed) return@post
+                          if (items.isEmpty()) toast("ভিডিও পাওয়া যায়নি বা অনুমতি দেওয়া হয়নি") else openLibrary(items)
+                      }
+                  }
+              }
+
+              private fun openLibrary(items: List<Pair<Long, String>>) {
+                  val store = android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                  val adapter = object : BaseAdapter() {
+                      override fun getCount() = items.size
+                      override fun getItem(i: Int) = items[i]
+                      override fun getItemId(i: Int) = items[i].first
+                      override fun getView(i: Int, old: View?, parent: ViewGroup): View {
+                          val row = LinearLayout(this@MainActivity).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(8), dp(14), dp(8)) }
+                          val image = ImageView(this@MainActivity).apply { scaleType = ImageView.ScaleType.CENTER_CROP; setBackgroundColor(Color.DKGRAY) }
+                          row.addView(image, LinearLayout.LayoutParams(dp(96), dp(58)))
+                          row.addView(TextView(this@MainActivity).apply { text = items[i].second; maxLines = 2; setPadding(dp(12), 0, 0, 0) })
+                          val uri = android.content.ContentUris.withAppendedId(store, items[i].first)
+                          if (android.os.Build.VERSION.SDK_INT >= 29) worker.execute {
+                              val thumb = runCatching { contentResolver.loadThumbnail(uri, android.util.Size(320, 200), null) }.getOrNull()
+                              mainHandler.post { image.setImageBitmap(thumb) }
+                          }
+                          return row
+                      }
+                  }
+                  AlertDialog.Builder(this).setTitle("ভিডিও লাইব্রেরি (${items.size})")
+                      .setAdapter(adapter) { _, i ->
+                          savePosition(); clearCache(); selectedSubtitle = null
+                          selectedVideo = android.content.ContentUris.withAppendedId(store, items[i].first)
+                          selectedText.text = items[i].second
+                          playSelectedVideo()
+                      }.setNegativeButton("বন্ধ", null).show()
+              }''')
+          P.write_text(s)
+          PY_EOF
